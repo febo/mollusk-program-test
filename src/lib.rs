@@ -1,5 +1,12 @@
-//! A stateful ProgramTest-shaped harness. All supplied programs execute as SBF.
-//! Epoch rewards are deliberately owned by consumer fixtures, not this crate.
+//! An SBF-only, stateful adapter for the solana-program-test API.
+//! 
+//! This crate is a drop-in replacement for `solana-program-test` that runs SBF programs in a
+//! single-threaded, deterministic runtime instead of spawning a validator process using mollusk
+//! as a backend.
+//! 
+//! It is intended for running existing tests that use `solana-program-test` with minimal changes,
+//! while removing the overhead of spawning a validator process.
+
 #![allow(deprecated)]
 
 mod runtime;
@@ -33,6 +40,12 @@ pub enum BanksClientError {
     TransactionError(#[from] TransactionError),
 }
 impl BanksClientError {
+    /// Returns the inner [`TransactionError`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the error is not a [`BanksClientError::TransactionError`].
+    #[must_use]
     pub fn unwrap(&self) -> TransactionError {
         match self {
             Self::TransactionError(e) => e.clone(),
@@ -41,15 +54,18 @@ impl BanksClientError {
     }
 }
 impl From<BanksClientError> for TransportError {
+    /// Maps transaction and I/O errors to their transport equivalents; any other
+    /// client error is wrapped as an I/O error.
     fn from(e: BanksClientError) -> Self {
         match e {
             BanksClientError::TransactionError(e) => Self::TransactionError(e),
             BanksClientError::Io(e) => Self::IoError(e),
-            e => Self::IoError(io::Error::other(e)),
+            e @ BanksClientError::ClientError(_) => Self::IoError(io::Error::other(e)),
         }
     }
 }
 impl From<BanksClientError> for io::Error {
+    /// Wraps the client error as an [`io::ErrorKind::Other`] error.
     fn from(e: BanksClientError) -> Self {
         Self::other(e)
     }
@@ -78,12 +94,17 @@ pub struct BanksTransactionResultWithSimulation {
 
 type Command = Box<dyn FnOnce(&mut Runtime) + Send>;
 
-/// Clones share one ordered runtime; different ProgramTests never share state.
+/// Clones share one ordered runtime; different `ProgramTest`s never share state.
 #[derive(Clone)]
 pub struct BanksClient {
     sender: mpsc::Sender<Command>,
 }
+
 impl BanksClient {
+    /// Runs `f` on the worker thread that owns the [`Runtime`] and awaits its
+    /// result without blocking the async executor.
+    ///
+    /// Returns a [`BanksClientError::ClientError`] if the worker has stopped.
     async fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Runtime) -> T + Send + 'static,
@@ -97,6 +118,15 @@ impl BanksClient {
         rx.await
             .map_err(|_| BanksClientError::ClientError("Mollusk worker stopped"))
     }
+
+    /// Runs `f` on the worker thread that owns the [`Runtime`] and blocks the
+    /// current thread until it completes.
+    ///
+    /// Used by the synchronous [`ProgramTestContext`] methods.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the worker has stopped.
     fn call_sync<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Runtime) -> T + Send + 'static,
@@ -109,30 +139,54 @@ impl BanksClient {
             .expect("Mollusk worker stopped");
         rx.recv().expect("Mollusk worker stopped")
     }
+
+    /// Executes `transaction` and commits its effects to the runtime state.
+    ///
+    /// Re-submitting a transaction with an already processed signature (while
+    /// its blockhash is still recent) returns the cached result without
+    /// executing it again.
     pub async fn process_transaction(
         &self,
         transaction: Transaction,
     ) -> Result<(), BanksClientError> {
-        self.call(move |r| r.execute(transaction, false).result.unwrap())
+        self.call(move |r| r.execute(&transaction, false).result.unwrap())
             .await?
             .map_err(Into::into)
     }
+
+    /// Executes `transaction` without committing any state changes, returning
+    /// the result together with logs, consumed compute units, loaded account
+    /// data size and return data.
+    ///
+    /// Signatures are not verified during simulation.
     pub async fn simulate_transaction(
         &self,
         transaction: Transaction,
     ) -> Result<BanksTransactionResultWithSimulation, BanksClientError> {
-        self.call(move |r| r.execute(transaction, true)).await
+        self.call(move |r| r.execute(&transaction, true)).await
     }
+
+    /// Returns the account stored at `key`, or `None` if it does not exist or
+    /// has zero lamports.
     pub async fn get_account(&self, key: Pubkey) -> Result<Option<Account>, BanksClientError> {
         self.call(move |r| r.accounts.get(&key).filter(|a| a.lamports != 0).cloned())
             .await
     }
+
+    /// Returns the lamport balance of `key`, or `0` if the account does not exist.
     pub async fn get_balance(&self, key: Pubkey) -> Result<u64, BanksClientError> {
         Ok(self.get_account(key).await?.map_or(0, |a| a.lamports))
     }
+
+    /// Returns the current [`Rent`] sysvar.
     pub async fn get_rent(&self) -> Result<Rent, BanksClientError> {
         self.call(|r| r.vm.sysvars.rent.clone()).await
     }
+
+    /// Reads and deserializes the sysvar account of type `T`.
+    ///
+    /// Returns an error if the sysvar account is missing or its data cannot be
+    /// deserialized.
     pub async fn get_sysvar<T: SysvarId + DeserializeOwned>(&self) -> Result<T, BanksClientError> {
         let account = self
             .get_account(T::id())
@@ -140,13 +194,24 @@ impl BanksClient {
             .ok_or(BanksClientError::ClientError("missing sysvar"))?;
         bincode::deserialize(&account.data).map_err(|e| io::Error::other(e).into())
     }
+
+    /// Returns the current slot from the [`Clock`](solana_clock::Clock) sysvar.
     pub async fn get_root_slot(&self) -> Result<u64, BanksClientError> {
         self.call(|r| r.vm.sysvars.clock.slot).await
     }
+
     /// Produce a fresh hash deterministically instead of relying on a ticking thread.
+    ///
+    /// Every call registers a new recent blockhash, so transactions built with
+    /// different results of this method always have distinct signatures.
     pub async fn get_latest_blockhash(&self) -> Result<Hash, BanksClientError> {
-        self.call(|r| r.refresh_hash()).await
+        self.call(Runtime::refresh_hash).await
     }
+
+    /// Returns a blockhash different from `old`.
+    ///
+    /// If `old` is still the latest blockhash, a new one is produced; otherwise
+    /// the current latest blockhash is returned.
     pub async fn get_new_latest_blockhash(&self, old: &Hash) -> io::Result<Hash> {
         let old = *old;
         Ok(self
@@ -168,45 +233,79 @@ pub struct ProgramTest {
     compute_max_units: Option<u64>,
 }
 impl ProgramTest {
+    /// Creates a new test harness with the SBF program `name` deployed at `id`.
+    ///
+    /// See [`ProgramTest::add_program`] for how the program artifact is located.
+    #[must_use]
     pub fn new(name: &str, id: Pubkey, processor: Option<()>) -> Self {
         let mut me = Self::default();
         me.add_program(name, id, processor);
         me
     }
+
+    /// Adds the SBF program `name` to be deployed at `id` under the upgradeable
+    /// BPF loader.
+    ///
+    /// The `{name}.so` artifact is searched for, in order, in `SBF_OUT_DIR`,
+    /// `BPF_OUT_DIR`, `tests/fixtures`, `target/deploy` and the current directory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `processor` is `Some` (host processors are not supported) or if
+    /// the artifact cannot be found or read.
     pub fn add_program(&mut self, name: &str, id: Pubkey, processor: Option<()>) {
         assert!(
             processor.is_none(),
             "host processors are unsupported; supply an SBF artifact"
         );
         let filename = format!("{name}.so");
-        let mut paths: Vec<PathBuf> = ["SBF_OUT_DIR", "BPF_OUT_DIR"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(PathBuf::from)
-            .collect();
-        paths.extend([
-            PathBuf::from("tests/fixtures"),
-            PathBuf::from("target/deploy"),
-            PathBuf::from("."),
-        ]);
-        let path = paths
+        let search_paths = [
+            std::env::var_os("SBF_OUT_DIR").map(PathBuf::from),
+            std::env::var_os("BPF_OUT_DIR").map(PathBuf::from),
+            Some(PathBuf::from("tests/fixtures")),
+            Some(PathBuf::from("target/deploy")),
+            Some(PathBuf::from(".")),
+        ];
+        let searched: Vec<_> = search_paths
             .iter()
-            .map(|p| p.join(&filename))
+            .filter_map(|p| p.as_ref().map(|pb| pb.join(&filename)))
+            .collect();
+        let path = searched
+            .iter()
             .find(|p| p.is_file())
-            .unwrap_or_else(|| panic!("missing SBF artifact {filename}; searched {paths:?}"));
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("missing SBF artifact {filename}; searched {searched:?}");
+            });
         self.programs
             .push((id, std::fs::read(path).expect("read SBF artifact")));
     }
+
+    /// Adds an account to the initial state of the runtime.
+    ///
+    /// Accounts are applied after the built-in programs and sysvars, so they can
+    /// be used to override them.
     pub fn add_account(&mut self, key: Pubkey, account: Account) {
         self.accounts.push((key, account));
     }
+
+    /// Sets the default compute unit limit for transactions that do not include
+    /// a `SetComputeUnitLimit` instruction. The value is capped at `1_400_000`.
     pub fn set_compute_max_units(&mut self, units: u64) {
         self.compute_max_units = Some(units);
     }
+
+    /// Starts the runtime and returns a client, a funded payer and the latest
+    /// blockhash.
     pub async fn start(self) -> (BanksClient, Keypair, Hash) {
         let context = self.start_with_context().await;
         (context.banks_client, context.payer, context.last_blockhash)
     }
+
+    /// Starts the runtime on a dedicated worker thread and returns a
+    /// [`ProgramTestContext`] for interacting with it.
+    ///
+    /// The returned payer is funded with one million SOL.
     pub async fn start_with_context(self) -> ProgramTestContext {
         let payer = Keypair::new();
         let payer_key = payer.pubkey();
@@ -242,14 +341,24 @@ pub struct ProgramTestContext {
     genesis_config: GenesisConfig,
 }
 impl ProgramTestContext {
+    /// Returns the genesis configuration used to initialize the runtime.
+    #[must_use]
     pub fn genesis_config(&self) -> &GenesisConfig {
         &self.genesis_config
     }
+
+    /// Stores `account` at `key`, replacing any existing account.
+    ///
+    /// Writing to a sysvar address also updates the sysvar used by the runtime.
     pub fn set_account(&mut self, key: &Pubkey, account: &AccountSharedData) {
         let (key, account) = (*key, Account::from(account.clone()));
         self.banks_client
             .call_sync(move |r| r.set_account(key, account));
     }
+
+    /// Overwrites the sysvar of type `T` with `sysvar`.
+    ///
+    /// The sysvar account is made rent-exempt for its new size.
     pub fn set_sysvar<T: SysvarId + Serialize>(&self, sysvar: &T) {
         let key = T::id();
         let data = bincode::serialize(sysvar).expect("serialize sysvar");
@@ -261,10 +370,20 @@ impl ProgramTestContext {
             r.set_account(key, account);
         });
     }
+
+    /// Advances the runtime to `slot`, updating the clock and stake history
+    /// sysvars and refreshing `last_blockhash`.
+    ///
+    /// Returns [`ProgramTestError::InvalidWarpSlot`] if `slot` is not greater
+    /// than the current slot.
     pub fn warp_to_slot(&mut self, slot: u64) -> Result<(), ProgramTestError> {
         self.last_blockhash = self.banks_client.call_sync(move |r| r.warp(slot))?;
         Ok(())
     }
+
+    /// Advances the runtime to the first slot of `epoch`.
+    ///
+    /// See [`ProgramTestContext::warp_to_slot`].
     pub fn warp_to_epoch(&mut self, epoch: u64) -> Result<(), ProgramTestError> {
         self.warp_to_slot(
             self.genesis_config
@@ -272,6 +391,9 @@ impl ProgramTestContext {
                 .get_first_slot_in_epoch(epoch),
         )
     }
+
+    /// Fetches a blockhash different from `last_blockhash`, stores it in
+    /// `last_blockhash` and returns it.
     pub async fn get_new_latest_blockhash(&mut self) -> io::Result<Hash> {
         self.last_blockhash = self
             .banks_client

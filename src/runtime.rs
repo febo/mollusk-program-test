@@ -27,6 +27,8 @@ use {
     std::collections::{HashMap, VecDeque},
 };
 
+const SET_COMPUTE_UNIT_LIMIT_IX: u8 = 2;
+
 pub(crate) struct Runtime {
     pub vm: Mollusk,
     pub accounts: HashMap<Pubkey, Account>,
@@ -37,6 +39,12 @@ pub(crate) struct Runtime {
     compute_max_units: Option<u64>,
 }
 impl Runtime {
+    /// Builds the runtime state from a [`ProgramTest`] configuration.
+    ///
+    /// Initializes the sysvars from `genesis`, loads the SPL and core BPF
+    /// programs, deploys the test programs under the upgradeable loader, adds a
+    /// fully active bootstrap stake account, funds `payer` and finally applies
+    /// the test's accounts on top.
     pub fn new(test: ProgramTest, payer: Pubkey, genesis: GenesisConfig) -> Self {
         let mut vm = Mollusk::default();
         vm.sysvars.epoch_schedule = genesis.epoch_schedule;
@@ -132,9 +140,16 @@ impl Runtime {
         me.refresh_hash();
         me
     }
+
+    /// Returns the most recently produced blockhash.
     pub fn latest_hash(&self) -> Hash {
         *self.hashes.back().unwrap()
     }
+
+    /// Produces a new random blockhash and makes it the latest one.
+    ///
+    /// Only the 151 most recent blockhashes are kept; cached transaction
+    /// statuses referencing an evicted blockhash are dropped.
     pub fn refresh_hash(&mut self) -> Hash {
         let hash = Hash::new_from_array(
             solana_keypair::Keypair::new().to_bytes()[..32]
@@ -149,10 +164,22 @@ impl Runtime {
             .retain(|_, (hash, _)| self.hashes.contains(hash));
         hash
     }
+
+    /// Writes the current Mollusk sysvar values into their accounts.
     fn sync_sysvars(&mut self) {
         self.accounts
             .extend(self.vm.sysvars.get_all_keyed_sysvar_accounts());
     }
+
+    /// Stores `account` at `key`.
+    ///
+    /// When `key` is a sysvar address, the account data is also deserialized
+    /// into the corresponding Mollusk sysvar. Setting the clock re-anchors the
+    /// slot/timestamp reference used to derive timestamps when warping.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` is a sysvar address and the data cannot be deserialized.
     pub fn set_account(&mut self, key: Pubkey, account: Account) {
         macro_rules! update {
             ($id:expr, $field:ident) => {
@@ -178,6 +205,11 @@ impl Runtime {
         }
         self.accounts.insert(key, account);
     }
+
+    /// Computes the unix timestamp for `slot` by extrapolating from the time
+    /// anchor using the genesis slot duration.
+    ///
+    /// Returns [`ProgramTestError::WarpOverflow`] on arithmetic overflow.
     fn timestamp(&self, slot: u64) -> Result<i64, ProgramTestError> {
         let delta = i128::from(slot) - i128::from(self.time_anchor.0);
         let nanos = delta
@@ -188,6 +220,15 @@ impl Runtime {
         i64::try_from(i128::from(self.time_anchor.1) + nanos.div_euclid(1_000_000_000))
             .map_err(|_| ProgramTestError::WarpOverflow)
     }
+
+    /// Advances the runtime to `slot` and returns a fresh blockhash.
+    ///
+    /// Updates the clock (slot, epoch and timestamps) and appends a stake
+    /// history entry for every epoch crossed, computed from the stake
+    /// delegations currently stored in the accounts.
+    ///
+    /// Returns [`ProgramTestError::InvalidWarpSlot`] if `slot` is not greater
+    /// than the current slot.
     pub fn warp(&mut self, slot: u64) -> Result<Hash, ProgramTestError> {
         let old = &self.vm.sysvars.clock;
         if slot <= old.slot {
@@ -249,23 +290,52 @@ impl Runtime {
         self.sync_sysvars();
         Ok(self.refresh_hash())
     }
-    pub fn execute(
-        &mut self,
-        tx: Transaction,
-        simulate: bool,
-    ) -> BanksTransactionResultWithSimulation {
-        let early = |err| BanksTransactionResultWithSimulation {
+
+    /// Creates a synthetic program account for a cached program not explicitly loaded.
+    fn synthetic_program_account(key: Pubkey) -> (Pubkey, Account) {
+        (
+            key,
+            Account {
+                lamports: 1,
+                owner: solana_sdk_ids::native_loader::id(),
+                executable: true,
+                ..Account::default()
+            },
+        )
+    }
+
+    /// Creates an early error response for transaction execution.
+    fn error_result(err: TransactionError) -> BanksTransactionResultWithSimulation {
+        BanksTransactionResultWithSimulation {
             result: Some(Err(err)),
             simulation_details: None,
-        };
+        }
+    }
+
+    /// Executes `tx` against the current account state.
+    ///
+    /// Performs the checks done by the bank before execution (sanitization,
+    /// signature verification, recent blockhash, duplicate signature, compute
+    /// budget, fee payer and loaded account data size), runs the instructions
+    /// and enforces rent-state transitions on writable accounts.
+    ///
+    /// When `simulate` is `false`, successful results are committed, the fee is
+    /// charged even on failure and the transaction status is cached by
+    /// signature. When `simulate` is `true`, signatures are not verified and no
+    /// state is modified.
+    pub fn execute(
+        &mut self,
+        tx: &Transaction,
+        simulate: bool,
+    ) -> BanksTransactionResultWithSimulation {
         if tx.sanitize().is_err() {
-            return early(TransactionError::SanitizeFailure);
+            return Self::error_result(TransactionError::SanitizeFailure);
         }
         if !simulate && tx.verify().is_err() {
-            return early(TransactionError::SignatureFailure);
+            return Self::error_result(TransactionError::SignatureFailure);
         }
         if !self.hashes.contains(&tx.message.recent_blockhash) {
-            return early(TransactionError::BlockhashNotFound);
+            return Self::error_result(TransactionError::BlockhashNotFound);
         }
         if !simulate {
             if let Some((_, result)) = self.statuses.get(&tx.signatures[0]) {
@@ -277,22 +347,22 @@ impl Runtime {
         }
         let message = &tx.message;
         let Some(payer) = message.account_keys.first().copied() else {
-            return early(TransactionError::AccountNotFound);
+            return Self::error_result(TransactionError::AccountNotFound);
         };
         let mut instructions = Vec::new();
         for compiled in &message.instructions {
             let Some(program_id) = message.account_keys.get(compiled.program_id_index as usize)
             else {
-                return early(TransactionError::SanitizeFailure);
+                return Self::error_result(TransactionError::SanitizeFailure);
             };
             if self.vm.program_cache.load_program(program_id).is_none() {
-                return early(TransactionError::InvalidProgramForExecution);
+                return Self::error_result(TransactionError::InvalidProgramForExecution);
             }
             let mut metas = Vec::new();
             for index in &compiled.accounts {
                 let index = *index as usize;
                 let Some(key) = message.account_keys.get(index) else {
-                    return early(TransactionError::SanitizeFailure);
+                    return Self::error_result(TransactionError::SanitizeFailure);
                 };
                 metas.push(AccountMeta {
                     pubkey: *key,
@@ -311,11 +381,11 @@ impl Runtime {
             &agave_feature_set::FeatureSet::all_enabled(),
         ) {
             Ok(limits) => limits,
-            Err(error) => return early(error),
+            Err(error) => return Self::error_result(error),
         };
         if !instructions
             .iter()
-            .any(|ix| ix.program_id == compute_budget::id() && ix.data.first() == Some(&2))
+            .any(|ix| ix.program_id == compute_budget::id() && ix.data.first() == Some(&SET_COMPUTE_UNIT_LIMIT_IX))
         {
             if let Some(units) = self.compute_max_units {
                 limits.compute_unit_limit = units.min(1_400_000) as u32;
@@ -328,15 +398,15 @@ impl Runtime {
         let fee = (u64::from(message.header.num_required_signatures) * 5000)
             .saturating_add(limits.get_prioritization_fee());
         let Some(payer_account) = self.accounts.get(&payer) else {
-            return early(TransactionError::AccountNotFound);
+            return Self::error_result(TransactionError::AccountNotFound);
         };
         if payer_account.owner != solana_sdk_ids::system_program::id()
             || !payer_account.data.is_empty()
         {
-            return early(TransactionError::InvalidAccountForFee);
+            return Self::error_result(TransactionError::InvalidAccountForFee);
         }
         if payer_account.lamports < fee {
-            return early(TransactionError::InsufficientFundsForFee);
+            return Self::error_result(TransactionError::InsufficientFundsForFee);
         }
         let mut accounts = Vec::new();
         for key in &message.account_keys {
@@ -346,15 +416,7 @@ impl Runtime {
             }
             if !self.accounts.contains_key(key) && self.vm.program_cache.load_program(key).is_some()
             {
-                accounts.push((
-                    *key,
-                    Account {
-                        lamports: 1,
-                        owner: solana_sdk_ids::native_loader::id(),
-                        executable: true,
-                        ..Account::default()
-                    },
-                ));
+                accounts.push(Self::synthetic_program_account(*key));
                 continue;
             }
             let mut account = self.accounts.get(key).cloned().unwrap_or_default();
@@ -385,7 +447,7 @@ impl Runtime {
             size.saturating_add(account.data.len() as u64)
         });
         if loaded_accounts_data_size > u64::from(limits.loaded_accounts_bytes.get()) {
-            return early(TransactionError::MaxLoadedAccountsDataSizeExceeded);
+            return Self::error_result(TransactionError::MaxLoadedAccountsDataSizeExceeded);
         }
         let return_data = std::rc::Rc::new(std::cell::RefCell::new(None));
         self.vm.invocation_inspect_callback = Box::new(ReturnDataCapture(return_data.clone()));
@@ -468,6 +530,7 @@ impl Runtime {
 
 struct ReturnDataCapture(std::rc::Rc<std::cell::RefCell<Option<crate::TransactionReturnData>>>);
 impl mollusk_svm::InvocationInspectCallback for ReturnDataCapture {
+    /// No-op; return data is only captured after an invocation.
     fn before_invocation(
         &self,
         _: &Mollusk,
@@ -478,6 +541,9 @@ impl mollusk_svm::InvocationInspectCallback for ReturnDataCapture {
         _: bool,
     ) {
     }
+
+    /// Records the transaction's return data after each instruction, or `None`
+    /// if it is empty.
     fn after_invocation(
         &self,
         _: &Mollusk,
