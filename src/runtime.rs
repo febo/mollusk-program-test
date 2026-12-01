@@ -17,6 +17,7 @@ use {
     solana_signature::Signature,
     solana_signer::Signer,
     solana_stake_interface::{
+        stake_flags::StakeFlags,
         stake_history::{StakeHistory, StakeHistoryEntry},
         state::{Delegation, Meta, Stake, StakeStateV2},
     },
@@ -54,7 +55,7 @@ impl Runtime {
             ..Clock::default()
         };
         vm.sysvars.rent = genesis.rent;
-        vm.sysvars.stake_history = Default::default();
+        vm.sysvars.stake_history = solana_sysvar::stake_history::StakeHistory::default();
         let mut accounts: HashMap<Pubkey, Account> =
             solana_program_binaries::spl_programs(&vm.sysvars.rent)
                 .into_iter()
@@ -105,7 +106,7 @@ impl Runtime {
                 },
                 credits_observed: 0,
             },
-            Default::default(),
+            StakeFlags::default(),
         );
         accounts.insert(
             solana_keypair::Keypair::new().pubkey(),
@@ -128,8 +129,11 @@ impl Runtime {
             accounts,
             hashes: VecDeque::new(),
             statuses: HashMap::new(),
-            slot_nanos: genesis.poh_config.target_tick_duration.as_nanos()
-                * u128::from(genesis.ticks_per_slot),
+            slot_nanos: genesis
+                .poh_config
+                .target_tick_duration
+                .as_nanos()
+                .saturating_mul(u128::from(genesis.ticks_per_slot)),
             time_anchor: (0, genesis.creation_time),
             compute_max_units: test.compute_max_units,
         };
@@ -211,14 +215,16 @@ impl Runtime {
     ///
     /// Returns [`ProgramTestError::WarpOverflow`] on arithmetic overflow.
     fn timestamp(&self, slot: u64) -> Result<i64, ProgramTestError> {
-        let delta = i128::from(slot) - i128::from(self.time_anchor.0);
+        let delta = i128::from(slot).saturating_sub(i128::from(self.time_anchor.0));
         let nanos = delta
             .checked_mul(
                 i128::try_from(self.slot_nanos).map_err(|_| ProgramTestError::WarpOverflow)?,
             )
             .ok_or(ProgramTestError::WarpOverflow)?;
-        i64::try_from(i128::from(self.time_anchor.1) + nanos.div_euclid(1_000_000_000))
-            .map_err(|_| ProgramTestError::WarpOverflow)
+        i64::try_from(
+            i128::from(self.time_anchor.1).saturating_add(nanos.div_euclid(1_000_000_000)),
+        )
+        .map_err(|_| ProgramTestError::WarpOverflow)
     }
 
     /// Advances the runtime to `slot` and returns a fresh blockhash.
@@ -269,7 +275,7 @@ impl Runtime {
             if history.get(previous_epoch).is_none() {
                 history.add(previous_epoch, entry);
             }
-            previous_epoch += 1;
+            previous_epoch = previous_epoch.saturating_add(1);
             // Once all delegations are stable, skip identical entries which would
             // be evicted from the 512-entry history. Never skip a scheduled change.
             if stable && previous_epoch < epoch.saturating_sub(512) {
@@ -279,7 +285,7 @@ impl Runtime {
                     .filter(|e| *e >= previous_epoch && *e != u64::MAX)
                     .min()
                     .unwrap_or(epoch);
-                previous_epoch = next_change.min(epoch - 512);
+                previous_epoch = next_change.min(epoch.saturating_sub(512));
             }
         }
         self.vm.sysvars.stake_history =
@@ -383,10 +389,10 @@ impl Runtime {
             Ok(limits) => limits,
             Err(error) => return Self::error_result(error),
         };
-        if !instructions
-            .iter()
-            .any(|ix| ix.program_id == compute_budget::id() && ix.data.first() == Some(&SET_COMPUTE_UNIT_LIMIT_IX))
-        {
+        if !instructions.iter().any(|ix| {
+            ix.program_id == compute_budget::id()
+                && ix.data.first() == Some(&SET_COMPUTE_UNIT_LIMIT_IX)
+        }) {
             if let Some(units) = self.compute_max_units {
                 limits.compute_unit_limit = units.min(1_400_000) as u32;
             }
@@ -421,7 +427,7 @@ impl Runtime {
             }
             let mut account = self.accounts.get(key).cloned().unwrap_or_default();
             if *key == payer {
-                account.lamports -= fee;
+                account.lamports = account.lamports.saturating_sub(fee);
             }
             accounts.push((*key, account));
         }
@@ -502,7 +508,8 @@ impl Runtime {
                     }
                 }
             } else {
-                self.accounts.get_mut(&payer).unwrap().lamports -= fee;
+                let account = self.accounts.get_mut(&payer).unwrap();
+                account.lamports = account.lamports.saturating_sub(fee);
             }
             self.statuses.insert(
                 tx.signatures[0],

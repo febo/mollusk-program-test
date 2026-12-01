@@ -1,9 +1,9 @@
 //! An SBF-only, stateful adapter for the solana-program-test API.
-//! 
+//!
 //! This crate is a drop-in replacement for `solana-program-test` that runs SBF programs in a
 //! single-threaded, deterministic runtime instead of spawning a validator process using mollusk
 //! as a backend.
-//! 
+//!
 //! It is intended for running existing tests that use `solana-program-test` with minimal changes,
 //! while removing the overhead of spawning a validator process.
 
@@ -11,8 +11,6 @@
 
 mod runtime;
 
-pub use solana_transaction_context::transaction::TransactionReturnData;
-pub use tokio;
 use {
     runtime::Runtime,
     serde::{de::DeserializeOwned, Serialize},
@@ -29,6 +27,7 @@ use {
     std::{io, path::PathBuf, sync::mpsc},
     thiserror::Error,
 };
+pub use {solana_transaction_context::transaction::TransactionReturnData, tokio};
 
 #[derive(Debug, Error)]
 pub enum BanksClientError {

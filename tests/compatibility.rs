@@ -4,9 +4,10 @@ use {
     solana_clock::Clock,
     solana_epoch_rewards::EpochRewards,
     solana_instruction::{AccountMeta, Instruction},
-    solana_keypair::Keypair,
+    solana_keypair::{Keypair, Signature},
     solana_signer::Signer,
     solana_stake_interface::{
+        stake_flags::StakeFlags,
         stake_history::{StakeHistory, StakeHistoryEntry},
         state::{Delegation, Meta, Stake, StakeStateV2},
     },
@@ -172,7 +173,7 @@ async fn fresh_blockhash_allows_retry_and_contexts_are_isolated() {
         &[&context.payer],
         new,
     );
-    tx.signatures[0] = Default::default();
+    tx.signatures[0] = Signature::default();
     assert_eq!(
         context
             .banks_client
@@ -246,7 +247,7 @@ async fn stake_history_tracks_activation_and_preserves_overrides() {
             },
             credits_observed: 0,
         },
-        Default::default(),
+        StakeFlags::default(),
     );
     let mut test = ProgramTest::default();
     test.add_account(
@@ -288,7 +289,7 @@ async fn unsigned_simulation_and_rent_failures_preserve_accounts() {
         context.last_blockhash,
     );
     let mut unsigned = tx.clone();
-    unsigned.signatures.fill(Default::default());
+    unsigned.signatures.fill(Signature::default());
     let simulation = context
         .banks_client
         .simulate_transaction(unsigned)
