@@ -57,6 +57,8 @@ impl Runtime {
             slots_per_year: genesis.slots_per_year(),
         };
         let mut vm = Mollusk::default();
+        // Return transaction rent errors below instead of panicking in Mollusk.
+        vm.config.rent_exempt_checks = false;
         vm.sysvars.epoch_schedule = genesis.epoch_schedule;
         vm.sysvars.clock = Clock {
             unix_timestamp: genesis.creation_time,
