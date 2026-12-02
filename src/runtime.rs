@@ -1,5 +1,6 @@
 use {
     crate::{
+        rewards::{self, InflationConfig, PendingRewards},
         BanksTransactionResultWithSimulation, ProgramTest, ProgramTestError,
         TransactionSimulationDetails,
     },
@@ -38,6 +39,10 @@ pub(crate) struct Runtime {
     slot_nanos: u128,
     time_anchor: (u64, i64),
     compute_max_units: Option<u64>,
+    /// Number of blocks produced so far; each warp produces one or two blocks.
+    block_height: u64,
+    inflation: InflationConfig,
+    pending_rewards: Option<PendingRewards>,
 }
 impl Runtime {
     /// Builds the runtime state from a [`ProgramTest`] configuration.
@@ -47,6 +52,10 @@ impl Runtime {
     /// fully active bootstrap stake account, funds `payer` and finally applies
     /// the test's accounts on top.
     pub fn new(test: ProgramTest, payer: Pubkey, genesis: GenesisConfig) -> Self {
+        let inflation = InflationConfig {
+            inflation: genesis.inflation,
+            slots_per_year: genesis.slots_per_year(),
+        };
         let mut vm = Mollusk::default();
         vm.sysvars.epoch_schedule = genesis.epoch_schedule;
         vm.sysvars.clock = Clock {
@@ -136,6 +145,9 @@ impl Runtime {
                 .saturating_mul(u128::from(genesis.ticks_per_slot)),
             time_anchor: (0, genesis.creation_time),
             compute_max_units: test.compute_max_units,
+            block_height: 0,
+            inflation,
+            pending_rewards: None,
         };
         me.sync_sysvars();
         for (key, account) in test.accounts {
@@ -229,17 +241,80 @@ impl Runtime {
 
     /// Advances the runtime to `slot` and returns a fresh blockhash.
     ///
-    /// Updates the clock (slot, epoch and timestamps) and appends a stake
-    /// history entry for every epoch crossed, computed from the stake
-    /// delegations currently stored in the accounts.
+    /// Like `solana-program-test`, a warp produces a block at `slot - 1` (unless
+    /// it is the current slot) followed by a block at `slot`. On every block,
+    /// pending epoch rewards are distributed once due, and crossing an epoch
+    /// boundary calculates the rewards for the parent epoch. As a result,
+    /// warping to the first slot of an epoch leaves the rewards pending (the
+    /// `EpochRewards` sysvar is active), while warping to any later slot of
+    /// the epoch also distributes them.
     ///
     /// Returns [`ProgramTestError::InvalidWarpSlot`] if `slot` is not greater
     /// than the current slot.
     pub fn warp(&mut self, slot: u64) -> Result<Hash, ProgramTestError> {
-        let old = &self.vm.sysvars.clock;
-        if slot <= old.slot {
+        let current = self.vm.sysvars.clock.slot;
+        if slot <= current {
             return Err(ProgramTestError::InvalidWarpSlot);
         }
+        // Validate the target before mutating any state.
+        self.timestamp(slot)?;
+        let pre_warp_slot = slot - 1;
+        if pre_warp_slot > current {
+            self.new_block(pre_warp_slot)?;
+        }
+        self.new_block(slot)?;
+        Ok(self.refresh_hash())
+    }
+
+    /// Advances one slot and completes any pending reward distribution,
+    /// returning a fresh blockhash.
+    pub fn force_reward_interval_end(&mut self) -> Result<Hash, ProgramTestError> {
+        let slot = self
+            .vm
+            .sysvars
+            .clock
+            .slot
+            .checked_add(1)
+            .ok_or(ProgramTestError::WarpOverflow)?;
+        self.new_block(slot)?;
+        Ok(self.refresh_hash())
+    }
+
+    /// Adds `credits` to the current epoch of the vote account at `vote`.
+    pub fn increment_vote_account_credits(&mut self, vote: &Pubkey, credits: u64) {
+        rewards::increment_vote_account_credits(self, vote, credits);
+    }
+
+    /// Produces a new block at `slot`.
+    ///
+    /// Distributes pending rewards that are due, advances the clock and stake
+    /// history and, when an epoch boundary is crossed, calculates the rewards
+    /// for the parent epoch.
+    fn new_block(&mut self, slot: u64) -> Result<(), ProgramTestError> {
+        let parent_epoch = self.vm.sysvars.clock.epoch;
+        self.block_height = self.block_height.saturating_add(1);
+        if self
+            .pending_rewards
+            .as_ref()
+            .is_some_and(|p| p.is_due(self.block_height))
+        {
+            self.pending_rewards.take().unwrap().distribute(self);
+        }
+        self.advance_clock(slot)?;
+        if self.vm.sysvars.clock.epoch > parent_epoch {
+            let config = self.inflation.clone();
+            let pending =
+                rewards::begin_epoch_rewards(self, &config, parent_epoch, self.block_height);
+            self.pending_rewards = Some(pending);
+        }
+        Ok(())
+    }
+
+    /// Updates the clock (slot, epoch and timestamps) for `slot` and appends a
+    /// stake history entry for every epoch crossed, computed from the stake
+    /// delegations currently stored in the accounts.
+    fn advance_clock(&mut self, slot: u64) -> Result<(), ProgramTestError> {
+        let old = &self.vm.sysvars.clock;
         let schedule = self.vm.sysvars.epoch_schedule.clone();
         let epoch = schedule.get_epoch(slot);
         let timestamp = self.timestamp(slot)?;
@@ -294,7 +369,7 @@ impl Runtime {
         self.vm.sysvars.clock.unix_timestamp = timestamp;
         self.vm.sysvars.clock.epoch_start_timestamp = epoch_start;
         self.sync_sysvars();
-        Ok(self.refresh_hash())
+        Ok(())
     }
 
     /// Creates a synthetic program account for a cached program not explicitly loaded.

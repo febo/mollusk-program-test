@@ -100,7 +100,7 @@ async fn transactions_are_atomic_and_simulation_is_read_only() {
 }
 
 #[tokio::test]
-async fn warp_updates_time_history_and_shared_clients_without_rewards() {
+async fn warp_updates_time_history_rewards_and_shared_clients() {
     let mut context = ProgramTest::default().start_with_context().await;
     let cloned = context.banks_client.clone();
     let original: Clock = cloned.get_sysvar().await.unwrap();
@@ -115,6 +115,8 @@ async fn warp_updates_time_history_and_shared_clients_without_rewards() {
         ..EpochRewards::default()
     };
     context.set_sysvar(&rewards);
+    let before: EpochRewards = cloned.get_sysvar().await.unwrap();
+    assert_eq!(before, rewards);
     context.warp_to_slot(slot).unwrap();
     let clock: Clock = cloned.get_sysvar().await.unwrap();
     assert_eq!(clock.slot, slot);
@@ -128,9 +130,11 @@ async fn warp_updates_time_history_and_shared_clients_without_rewards() {
         cloned.get_latest_blockhash().await.unwrap(),
         context.last_blockhash
     );
+    // Crossing the epoch boundary recalculated the rewards, and warping past
+    // the first slot of the epoch distributed them.
     let after: EpochRewards = cloned.get_sysvar().await.unwrap();
-    assert!(after.active);
-    assert_eq!(after.total_rewards, 123);
+    assert!(!after.active);
+    assert_ne!(after.total_rewards, 123);
     context.set_sysvar(&Clock {
         unix_timestamp: 42,
         ..clock

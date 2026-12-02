@@ -1652,6 +1652,7 @@ dependencies = [
  "solana-epoch-schedule",
  "solana-genesis-config",
  "solana-hash",
+ "solana-inflation",
  "solana-instruction",
  "solana-instruction-error",
  "solana-keypair",
@@ -1673,6 +1674,7 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-error",
+ "solana-vote-interface",
  "thiserror 2.0.20",
  "tokio",
 ]

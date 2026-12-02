@@ -9,6 +9,7 @@
 
 #![allow(deprecated)]
 
+mod rewards;
 mod runtime;
 
 use {
@@ -359,19 +360,37 @@ impl ProgramTestContext {
     ///
     /// The sysvar account is made rent-exempt for its new size.
     pub fn set_sysvar<T: SysvarId + Serialize>(&self, sysvar: &T) {
-        let key = T::id();
         let data = bincode::serialize(sysvar).expect("serialize sysvar");
-        self.banks_client.call_sync(move |r| {
-            let mut account = r.accounts.get(&key).cloned().unwrap_or_default();
-            account.data = data;
-            account.owner = solana_sdk_ids::sysvar::id();
-            account.lamports = r.vm.sysvars.rent.minimum_balance(account.data.len());
-            r.set_account(key, account);
-        });
+        self.banks_client
+            .call_sync(move |r| rewards::store_sysvar_data(r, T::id(), data));
+    }
+
+    /// Manually increments vote credits for the current epoch in the vote
+    /// account at `vote_account_address` to simulate validator voting activity.
+    ///
+    /// The account is stored back as a `VoteStateV4`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the vote account does not exist or cannot be deserialized.
+    pub fn increment_vote_account_credits(
+        &mut self,
+        vote_account_address: &Pubkey,
+        number_of_credits: u64,
+    ) {
+        let key = *vote_account_address;
+        self.banks_client
+            .call_sync(move |r| r.increment_vote_account_credits(&key, number_of_credits));
     }
 
     /// Advances the runtime to `slot`, updating the clock and stake history
     /// sysvars and refreshing `last_blockhash`.
+    ///
+    /// Crossing an epoch boundary calculates inflation rewards for the parent
+    /// epoch, paying vote commissions and activating the `EpochRewards`
+    /// sysvar. Stake rewards are distributed in the following block: warping
+    /// to the first slot of an epoch leaves them pending, while warping to any
+    /// later slot (or warping again) distributes them.
     ///
     /// Returns [`ProgramTestError::InvalidWarpSlot`] if `slot` is not greater
     /// than the current slot.
@@ -389,6 +408,15 @@ impl ProgramTestContext {
                 .epoch_schedule
                 .get_first_slot_in_epoch(epoch),
         )
+    }
+
+    /// Advances one slot and forces the end of any pending epoch reward
+    /// distribution, refreshing `last_blockhash`.
+    pub fn warp_forward_force_reward_interval_end(&mut self) -> Result<(), ProgramTestError> {
+        self.last_blockhash = self
+            .banks_client
+            .call_sync(Runtime::force_reward_interval_end)?;
+        Ok(())
     }
 
     /// Fetches a blockhash different from `last_blockhash`, stores it in
