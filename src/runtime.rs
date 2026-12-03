@@ -457,7 +457,7 @@ impl Runtime {
                 metas.push(AccountMeta {
                     pubkey: *key,
                     is_signer: message.is_signer(index),
-                    is_writable: message.is_maybe_writable(index, None),
+                    is_writable: message.is_maybe_writable_with_reserved_addresses(index, None as Option<&std::collections::BTreeSet<solana_pubkey::Pubkey>>),
                 });
             }
             instructions.push(Instruction {
@@ -566,7 +566,7 @@ impl Runtime {
         let mut raw_result = result.raw_result;
         if raw_result.is_ok() {
             for (index, key) in message.account_keys.iter().enumerate() {
-                if !message.is_maybe_writable(index, None)
+                if !message.is_maybe_writable_with_reserved_addresses(index, None as Option<&std::collections::BTreeSet<solana_pubkey::Pubkey>>)
                     || *key == solana_sdk_ids::incinerator::id()
                 {
                     continue;
