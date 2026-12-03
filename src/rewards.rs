@@ -77,7 +77,7 @@ impl InflationConfig {
         if self.slots_per_year <= 0.0 {
             return 0;
         }
-        let schedule = &runtime.vm.sysvars.epoch_schedule;
+        let schedule = &runtime.vm.sysvars().epoch_schedule;
         let slot_in_year =
             schedule.get_first_slot_in_epoch(current_epoch) as f64 / self.slots_per_year;
         let validator_rate = self.inflation.validator(slot_in_year);
@@ -109,7 +109,7 @@ pub(crate) fn increment_vote_account_credits(
     let mut state = VoteStateV4::deserialize(&account.data, vote_key)
         .unwrap_or_else(|e| panic!("invalid vote account {vote_key}: {e}"));
     if credits > 0 {
-        let epoch = runtime.vm.sysvars.clock.epoch;
+        let epoch = runtime.vm.sysvars().clock.epoch;
         let epoch_credits = &mut state.epoch_credits;
         match epoch_credits.last().copied() {
             // never seen a credit
@@ -146,7 +146,7 @@ pub(crate) fn begin_epoch_rewards(
     rewarded_epoch: Epoch,
     block_height: u64,
 ) -> PendingRewards {
-    let current_epoch = runtime.vm.sysvars.clock.epoch;
+    let current_epoch = runtime.vm.sysvars().clock.epoch;
     let capitalization = runtime
         .accounts
         .values()
@@ -266,7 +266,7 @@ pub(crate) fn begin_epoch_rewards(
             && (account.owner != system_program::id()
                 || !runtime
                     .vm
-                    .sysvars
+                    .sysvars()
                     .rent
                     .is_exempt(post_lamports, account.data.len()))
         {
@@ -328,7 +328,7 @@ impl PendingRewards {
             runtime.set_account(payment.stake_key, account);
             distributed = distributed.saturating_add(payment.lamports);
         }
-        let mut sysvar = runtime.vm.sysvars.epoch_rewards.clone();
+        let mut sysvar = runtime.vm.sysvars().epoch_rewards.clone();
         sysvar.distributed_rewards = sysvar.distributed_rewards.saturating_add(distributed);
         sysvar.active = false;
         store_sysvar(runtime, &sysvar);
@@ -434,6 +434,6 @@ pub(crate) fn store_sysvar_data(runtime: &mut Runtime, key: Pubkey, data: Vec<u8
     let mut account = runtime.accounts.get(&key).cloned().unwrap_or_default();
     account.data = data;
     account.owner = solana_sdk_ids::sysvar::id();
-    account.lamports = runtime.vm.sysvars.rent.minimum_balance(account.data.len());
+    account.lamports = runtime.vm.sysvars().rent.minimum_balance(account.data.len());
     runtime.set_account(key, account);
 }

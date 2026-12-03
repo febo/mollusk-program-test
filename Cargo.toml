@@ -12,10 +12,10 @@ agave-unstable-api = []
 [dependencies]
 agave-feature-set = { version = "=4.4.1", features = ["agave-unstable-api"] }
 bincode = "1.3.3"
-mollusk-svm = { version = "=0.16.0", features = ["all-builtins", "precompiles", "invocation-inspect-callback"] }
+mollusk-svm = { version = "0.18.1", features = ["all-builtins", "precompiles", "invocation-inspect-callback"] }
 serde = { version = "1", features = ["derive"] }
-solana-account = { version = "4.3.1", features = ["bincode"] }
-solana-clock = "3.1.0"
+solana-account = { version = "5", features = ["bincode"] }
+solana-clock = "3.1"
 solana-compute-budget = { version = "=4.4.1", features = ["agave-unstable-api"] }
 solana-compute-budget-instruction = { version = "=4.4.1", features = ["agave-unstable-api"] }
 solana-epoch-rewards = { version = "3.0.2", features = ["serde"] }
@@ -38,11 +38,13 @@ solana-signer = "3"
 solana-slot-hashes = { version = "3", features = ["serde"] }
 solana-stake-interface = { version = "4.2", features = ["bincode", "sysvar"] }
 solana-svm-log-collector = { version = "=4.4.1", features = ["agave-unstable-api"] }
+solana-svm-transaction = "6"
 solana-sysvar = { version = "4", features = ["bincode"] }
 solana-sysvar-id = "3.1"
+solana-stake-history = "2"
 solana-transaction = { version = "4", features = ["verify", "serde"] }
 solana-transaction-context = { version = "=4.4.1", features = ["agave-unstable-api"] }
-solana-transaction-error = { version = "3", features = ["serde"] }
+solana-transaction-error = { version = "4", features = ["serde"] }
 solana-vote-interface = { version = "6", features = ["bincode"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }

@@ -180,7 +180,7 @@ impl BanksClient {
 
     /// Returns the current [`Rent`] sysvar.
     pub async fn get_rent(&self) -> Result<Rent, BanksClientError> {
-        self.call(|r| r.vm.sysvars.rent.clone()).await
+        self.call(|r| r.vm.sysvars().rent.clone()).await
     }
 
     /// Reads and deserializes the sysvar account of type `T`.
@@ -197,7 +197,7 @@ impl BanksClient {
 
     /// Returns the current slot from the [`Clock`](solana_clock::Clock) sysvar.
     pub async fn get_root_slot(&self) -> Result<u64, BanksClientError> {
-        self.call(|r| r.vm.sysvars.clock.slot).await
+        self.call(|r| r.vm.sysvars().clock.slot).await
     }
 
     /// Produce a fresh hash deterministically instead of relying on a ticking thread.

@@ -17,6 +17,7 @@ use {
     solana_sdk_ids::{bpf_loader_upgradeable, compute_budget, sysvar},
     solana_signature::Signature,
     solana_signer::Signer,
+    solana_stake_history,
     solana_stake_interface::{
         stake_flags::StakeFlags,
         stake_history::{StakeHistory, StakeHistoryEntry},
@@ -59,19 +60,24 @@ impl Runtime {
         let mut vm = Mollusk::default();
         // Return transaction rent errors below instead of panicking in Mollusk.
         vm.config.rent_exempt_checks = false;
-        vm.sysvars.epoch_schedule = genesis.epoch_schedule;
-        vm.sysvars.clock = Clock {
+        vm.sysvars_mut().epoch_schedule = genesis.epoch_schedule;
+        vm.sysvars_mut().clock = Clock {
             unix_timestamp: genesis.creation_time,
             epoch_start_timestamp: genesis.creation_time,
             ..Clock::default()
         };
-        vm.sysvars.rent = genesis.rent;
-        vm.sysvars.stake_history = solana_sysvar::stake_history::StakeHistory::default();
+        vm.sysvars_mut().rent = genesis.rent;
+        // Initialize with a default stake history (empty)
+        {
+            let default_history: Vec<u8> = bincode::serialize(&StakeHistory::default()).unwrap();
+            let parsed: solana_stake_history::StakeHistory = bincode::deserialize(&default_history).unwrap();
+            vm.sysvars_mut().stake_history = parsed;
+        }
         let mut accounts: HashMap<Pubkey, Account> =
-            solana_program_binaries::spl_programs(&vm.sysvars.rent)
+            solana_program_binaries::spl_programs(&vm.sysvars().rent)
                 .into_iter()
                 .chain(solana_program_binaries::core_bpf_programs(
-                    &vm.sysvars.rent,
+                    &vm.sysvars().rent,
                     |_| true,
                 ))
                 .map(|(key, a)| (key, a.into()))
@@ -100,7 +106,8 @@ impl Runtime {
                 solana_program_binaries::bpf_loader_upgradeable_program_accounts(
                     &id,
                     &elf,
-                    &vm.sysvars.rent,
+                    &payer,
+                    &vm.sysvars().rent,
                 ),
             );
         }
@@ -186,7 +193,7 @@ impl Runtime {
     /// Writes the current Mollusk sysvar values into their accounts.
     fn sync_sysvars(&mut self) {
         self.accounts
-            .extend(self.vm.sysvars.get_all_keyed_sysvar_accounts());
+            .extend(self.vm.sysvars().get_all_keyed_sysvar_accounts());
     }
 
     /// Stores `account` at `key`.
@@ -202,7 +209,7 @@ impl Runtime {
         macro_rules! update {
             ($id:expr, $field:ident) => {
                 if key == $id {
-                    self.vm.sysvars.$field =
+                    self.vm.sysvars_mut().$field =
                         bincode::deserialize(&account.data).expect("invalid sysvar account");
                 }
             };
@@ -217,8 +224,8 @@ impl Runtime {
         update!(sysvar::recent_blockhashes::id(), recent_blockhashes);
         if key == Clock::id() {
             self.time_anchor = (
-                self.vm.sysvars.clock.slot,
-                self.vm.sysvars.clock.unix_timestamp,
+                self.vm.sysvars().clock.slot,
+                self.vm.sysvars().clock.unix_timestamp,
             );
         }
         self.accounts.insert(key, account);
@@ -254,7 +261,7 @@ impl Runtime {
     /// Returns [`ProgramTestError::InvalidWarpSlot`] if `slot` is not greater
     /// than the current slot.
     pub fn warp(&mut self, slot: u64) -> Result<Hash, ProgramTestError> {
-        let current = self.vm.sysvars.clock.slot;
+        let current = self.vm.sysvars().clock.slot;
         if slot <= current {
             return Err(ProgramTestError::InvalidWarpSlot);
         }
@@ -273,7 +280,7 @@ impl Runtime {
     pub fn force_reward_interval_end(&mut self) -> Result<Hash, ProgramTestError> {
         let slot = self
             .vm
-            .sysvars
+            .sysvars()
             .clock
             .slot
             .checked_add(1)
@@ -293,7 +300,7 @@ impl Runtime {
     /// history and, when an epoch boundary is crossed, calculates the rewards
     /// for the parent epoch.
     fn new_block(&mut self, slot: u64) -> Result<(), ProgramTestError> {
-        let parent_epoch = self.vm.sysvars.clock.epoch;
+        let parent_epoch = self.vm.sysvars().clock.epoch;
         self.block_height = self.block_height.saturating_add(1);
         if self
             .pending_rewards
@@ -303,7 +310,7 @@ impl Runtime {
             self.pending_rewards.take().unwrap().distribute(self);
         }
         self.advance_clock(slot)?;
-        if self.vm.sysvars.clock.epoch > parent_epoch {
+        if self.vm.sysvars().clock.epoch > parent_epoch {
             let config = self.inflation.clone();
             let pending =
                 rewards::begin_epoch_rewards(self, &config, parent_epoch, self.block_height);
@@ -316,8 +323,8 @@ impl Runtime {
     /// stake history entry for every epoch crossed, computed from the stake
     /// delegations currently stored in the accounts.
     fn advance_clock(&mut self, slot: u64) -> Result<(), ProgramTestError> {
-        let old = &self.vm.sysvars.clock;
-        let schedule = self.vm.sysvars.epoch_schedule.clone();
+        let old = self.vm.sysvars().clock.clone();
+        let schedule = self.vm.sysvars().epoch_schedule.clone();
         let epoch = schedule.get_epoch(slot);
         let timestamp = self.timestamp(slot)?;
         let epoch_start = if epoch == old.epoch {
@@ -326,7 +333,7 @@ impl Runtime {
             self.timestamp(schedule.get_first_slot_in_epoch(epoch))?
         };
         let mut history: StakeHistory =
-            bincode::deserialize(&bincode::serialize(&self.vm.sysvars.stake_history).unwrap())
+            bincode::deserialize(&bincode::serialize(&self.vm.sysvars().stake_history).unwrap())
                 .unwrap();
         let delegations: Vec<_> = self
             .accounts
@@ -365,11 +372,11 @@ impl Runtime {
                 previous_epoch = next_change.min(epoch.saturating_sub(512));
             }
         }
-        self.vm.sysvars.stake_history =
+        self.vm.sysvars_mut().stake_history =
             bincode::deserialize(&bincode::serialize(&history).unwrap()).unwrap();
         self.vm.warp_to_slot(slot);
-        self.vm.sysvars.clock.unix_timestamp = timestamp;
-        self.vm.sysvars.clock.epoch_start_timestamp = epoch_start;
+        self.vm.sysvars_mut().clock.unix_timestamp = timestamp;
+        self.vm.sysvars_mut().clock.epoch_start_timestamp = epoch_start;
         self.sync_sysvars();
         Ok(())
     }
@@ -459,12 +466,28 @@ impl Runtime {
                 data: compiled.data.clone(),
             });
         }
-        let mut limits = match solana_compute_budget_instruction::instructions_processor::process_compute_budget_instructions(
-            message.instructions.iter().map(|ix| (&message.account_keys[ix.program_id_index as usize], ix.into())),
-            &agave_feature_set::FeatureSet::all_enabled(),
-        ) {
-            Ok(limits) => limits,
-            Err(error) => return Self::error_result(error),
+        let mut limits = {
+            // Convert instructions to SVMInstruction temporarily for processing
+            match solana_compute_budget_instruction::instructions_processor::process_compute_budget_instructions(
+                message
+                    .account_keys
+                    .iter()
+                    .zip(message.instructions.iter())
+                    .map(|(program_id, ix)| {
+                        (
+                            program_id,
+                            solana_svm_transaction::instruction::SVMInstruction {
+                                program_id_index: ix.program_id_index,
+                                accounts: &ix.accounts,
+                                data: &ix.data,
+                            },
+                        )
+                    }),
+                &agave_feature_set::FeatureSet::all_enabled(),
+            ) {
+                Ok(limits) => limits,
+                Err(error) => return Self::error_result(error),
+            }
         };
         if !instructions.iter().any(|ix| {
             ix.program_id == compute_budget::id()
@@ -477,7 +500,7 @@ impl Runtime {
         let mut budget = ComputeBudget::new_with_defaults(true);
         budget.compute_unit_limit = u64::from(limits.compute_unit_limit);
         budget.heap_size = limits.updated_heap_bytes;
-        self.vm.compute_budget = budget;
+        self.vm.set_compute_budget(budget);
         let fee = (u64::from(message.header.num_required_signatures) * 5000)
             .saturating_add(limits.get_prioritization_fee());
         let Some(payer_account) = self.accounts.get(&payer) else {
@@ -555,7 +578,7 @@ impl Runtime {
                 if post.lamports == 0
                     || self
                         .vm
-                        .sysvars
+                        .sysvars()
                         .rent
                         .is_exempt(post.lamports, post.data.len())
                 {
@@ -563,7 +586,7 @@ impl Runtime {
                 }
                 let allowed = self.accounts.get(key).is_some_and(|pre| {
                     pre.lamports > 0
-                        && !self.vm.sysvars.rent.is_exempt(pre.lamports, pre.data.len())
+                        && !self.vm.sysvars().rent.is_exempt(pre.lamports, pre.data.len())
                         && post.data.len() == pre.data.len()
                         && post.lamports <= pre.lamports
                 });
